@@ -9,7 +9,7 @@ const MODELS = [
   ['meteofrance_seamless', 'Météo-France'],
   ['gfs_seamless', 'NOAA GFS'],
 ];
-const DEF = { speed: 28, mass: 85, boost: 25, vmax: 55, models: ['knmi_seamless', 'icon_seamless', 'ecmwf_ifs025', 'meteofrance_seamless'], timeOfDay: '', windAdj: true, mode: 'wind' };
+const DEF = { mass: 85, models: ['knmi_seamless', 'icon_seamless', 'ecmwf_ifs025', 'meteofrance_seamless'], timeOfDay: '', windAdj: true, mode: 'wind' };
 
 /* ---------- storage ---------- */
 const store = {
@@ -17,6 +17,7 @@ const store = {
   set(k, v) { try { localStorage.setItem('rc.' + k, JSON.stringify(v)); return true; } catch { return false; } },
 };
 let cfg = Object.assign({}, DEF, store.get('cfg', {}));
+delete cfg.speed; delete cfg.boost; delete cfg.vmax; // keys from older versions
 let routes = store.get('routes', []);
 let state = { routeId: store.get('last', ''), result: null, cursor: 0, map: null, layers: null, fitFor: '' };
 
@@ -89,23 +90,40 @@ function resample(raw) {
   return out;
 }
 
-/* ---------- pace model: power-balance, calibrated to your flat speed ---------- */
-const G = 9.81, CRR = 0.0055, CDA = 0.36, RHO = 1.22;
-function paceModel() {
-  const v0 = cfg.speed / 3.6, m = cfg.mass;
-  const P0 = v0 * (m * G * CRR + 0.5 * RHO * CDA * v0 * v0);
-  const vmax = cfg.vmax / 3.6;
-  return (grade, head) => {
-    let P = P0;
-    if (grade > 0) P *= 1 + Math.min(cfg.boost / 100, grade * cfg.boost / 100 * 20); // full boost from 5 %
-    else if (grade < 0) P *= Math.max(0, 1 + grade * 15); // ease off on descents, coast below -6.7 %
-    const th = Math.atan(grade), Fg = m * G * (Math.sin(th) + CRR * Math.cos(th));
-    const f = v => v * Fg + 0.5 * RHO * CDA * (v + head) * Math.abs(v + head) * v - P;
-    let lo = 0.5, hi = vmax;
-    if (f(hi) < 0) return vmax;
-    if (f(lo) > 0) return lo;
-    for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (f(mid) > 0) hi = mid; else lo = mid; }
-    return Math.max(1.5, lo);
+/* ---------- pace model: power-balance from your watts per km range ---------- */
+const G = 9.81, CRR = 0.0055, CDA = 0.36, RHO = 1.22, DRIVE = 0.97, VMAX = 50 / 3.6, CLIMB_AT = 0.02;
+const DEF_POWER = { flat: 130, climb: 150 };
+const routeKm = r => { let d = 0; for (let i = 1; i < r.pts.length; i++) d += dist(r.pts[i - 1], r.pts[i]); return d / 1000; };
+// make sure a route has at least one power range (covers the whole route by default)
+function ensurePower(r) {
+  if (!Array.isArray(r.power) || !r.power.length) { r.power = [{ from: 0, to: Math.ceil(routeKm(r)), ...DEF_POWER }]; store.set('routes', routes); }
+  return r.power;
+}
+const wOk = w => isFinite(w) && w >= 30 && w <= 600;
+const validRanges = list => (list || []).filter(x => isFinite(x.from) && isFinite(x.to) && x.to > x.from && wOk(x.flat) && wOk(x.climb)).sort((a, b) => a.from - b.from);
+// range in force at a km: the one covering it, else the last one before it, else the first one
+function rangeAt(rs, km) {
+  let cover = null, before = null;
+  for (const x of rs) { if (km >= x.from && km < x.to) cover = x; if (x.to <= km) before = x; }
+  return cover || before || rs[0] || DEF_POWER;
+}
+function solveSpeed(watts, grade, head) {
+  const m = cfg.mass, P = watts * DRIVE;
+  const th = Math.atan(grade), Fg = m * G * (Math.sin(th) + CRR * Math.cos(th));
+  const f = v => v * Fg + 0.5 * RHO * CDA * (v + head) * Math.abs(v + head) * v - P;
+  let lo = 0.5, hi = VMAX;
+  if (f(hi) < 0) return VMAX; // would go faster: capped at 50 km/h
+  if (f(lo) > 0) return Math.max(1.5, lo);
+  for (let k = 0; k < 40; k++) { const mid = (lo + hi) / 2; if (f(mid) > 0) hi = mid; else lo = mid; }
+  return Math.max(1.5, lo);
+}
+function paceModel(ranges) {
+  const rs = validRanges(ranges);
+  return (grade, head, d) => {
+    const x = rangeAt(rs, d / 1000);
+    // flat watts on flat and downhill, climbing watts from 2 %, blended in between
+    const W = grade <= 0 ? x.flat : x.flat + (x.climb - x.flat) * Math.min(1, grade / CLIMB_AT);
+    return solveSpeed(W, grade, head);
   };
 }
 // stops: [{date:'YYYY-MM-DD', from:'HH:MM', until:'HH:MM', daily:bool}] -> sorted absolute intervals
@@ -130,8 +148,8 @@ function expandStops(list) {
   return merged;
 }
 // returns arrival time per point, stops actually used, and pure riding time
-function timeRoute(pts, start, headAt, stops) {
-  const sp = paceModel(), t = [], hits = [];
+function timeRoute(pts, start, headAt, stops, power) {
+  const sp = paceModel(power), t = [], hits = [];
   let now = start, k = 0, moving = 0;
   const pause = i => {
     while (k < stops.length && stops[k].e <= now) k++;
@@ -140,7 +158,7 @@ function timeRoute(pts, start, headAt, stops) {
   t.push(now); pause(0);
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1], dd = pts[i].d - a.d;
-    const dt = dd / sp(a.grade, headAt ? headAt(i - 1) : 0);
+    const dt = dd / sp(a.grade, headAt ? headAt(i - 1) : 0, a.d);
     moving += dt; now += dt; t.push(now); pause(i);
   }
   if (hits.length && hits[0].i === 0) t[0] = hits[0].dep; // start time falls inside a stop: wait, then go
@@ -255,8 +273,8 @@ async function run(force) {
     for (const s of samp) { const dd = Math.abs(pts[s.i].d - p.d); if (dd < bd) { bd = dd; best = s; } }
     return best.li;
   });
-  const stops = expandStops(r.stops || []);
-  const p1 = timeRoute(pts, start, null, stops), t1 = p1.t;
+  const stops = expandStops(r.stops || []), power = ensurePower(r);
+  const p1 = timeRoute(pts, start, null, stops, power), t1 = p1.t;
   status(`Getting forecast for ${locs.length} points…`);
   let wx;
   try { wx = await getWeather(locs, start, t1[t1.length - 1] + 3 * 3600); }
@@ -265,7 +283,7 @@ async function run(force) {
   let pass = p1;
   if ($('#windAdj').checked) {
     const headAt = i => { const w = wxAt(wx, liOf[i], t1[i]); return 0.7 * w.WS / 3.6 * Math.cos((w.WD - pts[i].brg) * RAD); };
-    pass = timeRoute(pts, start, headAt, stops);
+    pass = timeRoute(pts, start, headAt, stops, power);
   }
   const times = pass.t;
   const rows = pts.map((p, i) => {
@@ -345,7 +363,7 @@ const render = {
     const windEff = $('#windAdj').checked ? Math.round((moving - moving0) / 60) : null;
     const dry = rainMm < 0.2 && maxPP < 30;
     $('#sum').innerHTML = `
-      <div class="kpi"><div class="lab">Ride</div><b>${fmtW(start)} → ${fmtW(end)}</b><small>${r1(total / 1000)} km · ${fmtDur(moving)} riding${hits.length ? ` · ${hits.length} stop${hits.length > 1 ? 's' : ''} · ${fmtDur(dur)} total` : ''} · ${r0(climb)} m up</small></div>
+      <div class="kpi"><div class="lab">Ride</div><b>${fmtW(start)} → ${fmtW(end)}</b><small>${r1(total / 1000)} km · ${fmtDur(moving)} riding (⌀ ${r1(total / moving * 3.6)} km/h)${hits.length ? ` · ${hits.length} stop${hits.length > 1 ? 's' : ''} · ${fmtDur(dur)} total` : ''} · ${r0(climb)} m up</small></div>
       <div class="kpi"><div class="lab">Temperature while riding</div><b>${r0(tmin)}–${r0(tmax)} °C</b><small>Feels like down to ${r0(amin)} °C</small></div>
       <div class="kpi"><div class="lab">Rain</div><b>${dry ? 'Dry' : r1(rainMm) + ' mm'}</b><small>${dry ? 'Max chance ' + r0(maxPP) + '%' : r1(wetKm) + ' km in rain · max chance ' + r0(maxPP) + '%'}</small></div>
       <div class="kpi"><div class="lab">Wind for you</div>
@@ -555,16 +573,66 @@ function bindStops() {
   });
 }
 
+/* ---------- power ranges editor (saved with each route) ---------- */
+const flatKmh = w => r1(solveSpeed(w, 0, 0) * 3.6);
+function renderPower() {
+  const r = activeRoute(), box = $('#power');
+  if (!r) { box.innerHTML = ''; return; }
+  const list = ensurePower(r);
+  box.innerHTML = list.map((x, k) => `
+    <div class="prange" data-k="${k}">
+      <div class="pgrid">
+        <label>From km<input type="number" data-f="from" min="0" step="any" inputmode="decimal" value="${esc(x.from)}"></label>
+        <label>To km<input type="number" data-f="to" min="0" step="any" inputmode="decimal" value="${esc(x.to)}"></label>
+        <label>Flat W<input type="number" data-f="flat" min="30" max="600" step="5" inputmode="numeric" value="${esc(x.flat)}"></label>
+        <label>Climb W<input type="number" data-f="climb" min="30" max="600" step="5" inputmode="numeric" value="${esc(x.climb)}"></label>
+        <button class="x" type="button" data-del="${k}" aria-label="Remove range ${k + 1}"${list.length < 2 ? ' disabled' : ''}>✕</button>
+      </div>
+      <div class="pinfo" id="pi${k}"></div>
+    </div>`).join('');
+  powerInfo();
+}
+function powerInfo() {
+  const r = activeRoute(); if (!r || !r.power) return;
+  r.power.forEach((x, k) => {
+    const el = $('#pi' + k); if (!el) return;
+    const bad = !(isFinite(x.from) && isFinite(x.to) && x.to > x.from);
+    el.classList.toggle('bad', bad);
+    el.innerHTML = bad ? 'Ignored: “To km” must be more than “From km”' : `≈ <b>${flatKmh(x.flat)} km/h</b> on the flat`;
+  });
+  const first = validRanges(r.power)[0];
+  $('#flatEst').textContent = first ? `≈ ${flatKmh(first.flat)} km/h on the flat` : '';
+}
+function bindPower() {
+  $('#addRange').addEventListener('click', () => {
+    const r = activeRoute(); if (!r) return;
+    const list = ensurePower(r), prev = list[list.length - 1], tot = Math.ceil(routeKm(r));
+    if (prev.to < tot) list.push({ from: prev.to, to: tot, flat: prev.flat, climb: prev.climb });
+    else { const mid = Math.round((prev.from + prev.to) / 2); list.push({ from: mid, to: prev.to, flat: prev.flat, climb: prev.climb }); prev.to = mid; }
+    store.set('routes', routes); renderPower(); run();
+  });
+  $('#power').addEventListener('input', e => {
+    const f = e.target.dataset.f, row = e.target.closest('.prange'), r = activeRoute();
+    if (!f || !row || !r) return;
+    const v = parseFloat(e.target.value);
+    if (!isFinite(v) || v < 0 || ((f === 'flat' || f === 'climb') && !wOk(v))) return; // keep last good value while typing
+    r.power[+row.dataset.k][f] = v;
+    store.set('routes', routes); powerInfo(); soon();
+  });
+  $('#power').addEventListener('click', e => {
+    const b = e.target.closest('[data-del]'), r = activeRoute(); if (!b || !r || r.power.length < 2) return;
+    r.power.splice(+b.dataset.del, 1); store.set('routes', routes); renderPower(); run();
+  });
+}
+
 /* ---------- route list & inputs ---------- */
 function fillRoutes() {
   const sel = $('#route');
-  sel.innerHTML = routes.length ? routes.map(r => {
-    let d = 0; for (let i = 1; i < r.pts.length; i++) d += dist(r.pts[i - 1], r.pts[i]);
-    return `<option value="${esc(r.id)}">${esc(r.name)} · ${Math.round(d / 1000)} km</option>`;
-  }).join('') : '<option value="">No routes yet</option>';
+  sel.innerHTML = routes.length ? routes.map(r => `<option value="${esc(r.id)}">${esc(r.name)} · ${Math.round(routeKm(r))} km</option>`
+  ).join('') : '<option value="">No routes yet</option>';
   if (!routes.find(r => r.id === state.routeId)) state.routeId = routes[0] ? routes[0].id : '';
   sel.value = state.routeId;
-  renderStops();
+  renderStops(); renderPower();
   $('#del').disabled = !routes.length;
 }
 async function importFile(file) {
@@ -578,7 +646,7 @@ async function importFile(file) {
 }
 function saveCfg() { store.set('cfg', cfg); }
 function initInputs() {
-  $('#speed').value = cfg.speed; $('#mass').value = cfg.mass; $('#boost').value = cfg.boost; $('#vmax').value = cfg.vmax;
+  $('#mass').value = cfg.mass;
   $('#windAdj').checked = cfg.windAdj;
   const now = new Date();
   let tod = cfg.timeOfDay;
@@ -598,12 +666,10 @@ function bind() {
   $('#importBtn').addEventListener('click', pick);
   $('#importBtn2').addEventListener('click', pick);
   $('#file').addEventListener('change', e => { const f = e.target.files[0]; if (f) importFile(f); e.target.value = ''; });
-  $('#route').addEventListener('change', e => { state.routeId = e.target.value; store.set('last', state.routeId); state.cursor = 0; renderStops(); run(); });
+  $('#route').addEventListener('change', e => { state.routeId = e.target.value; store.set('last', state.routeId); state.cursor = 0; renderStops(); renderPower(); run(); });
   $('#date').addEventListener('change', soon);
   $('#time').addEventListener('change', e => { cfg.timeOfDay = e.target.value; saveCfg(); soon(); });
-  $('#speed').addEventListener('input', e => { const v = +e.target.value; if (v >= 10 && v <= 50) { cfg.speed = v; saveCfg(); soon(); } });
-  for (const [id, k, lo, hi] of [['mass', 'mass', 40, 160], ['boost', 'boost', 0, 60], ['vmax', 'vmax', 25, 90]])
-    $('#' + id).addEventListener('input', e => { const v = +e.target.value; if (v >= lo && v <= hi) { cfg[k] = v; saveCfg(); soon(); } });
+  $('#mass').addEventListener('input', e => { const v = +e.target.value; if (v >= 40 && v <= 160) { cfg.mass = v; saveCfg(); powerInfo(); soon(); } });
   $('#reverse').addEventListener('change', () => { state.cursor = 0; run(); });
   $('#windAdj').addEventListener('change', e => { cfg.windAdj = e.target.checked; saveCfg(); run(); });
   $('#models').addEventListener('change', () => { cfg.models = [...document.querySelectorAll('#models input:checked')].map(i => i.value); saveCfg(); run(); });
@@ -654,6 +720,6 @@ async function takeShared() {
 }
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-initInputs(); bind(); bindStops(); fillRoutes();
+initInputs(); bind(); bindStops(); bindPower(); fillRoutes();
 takeShared().then(done => { if (!done) run(); });
 }

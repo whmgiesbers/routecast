@@ -1,5 +1,5 @@
 // Routecast service worker: offline app shell + receive GPX files shared from other apps
-const VER = 'rc-v3';
+const VER = 'rc-v4';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'lib/leaflet.js', 'lib/leaflet.css', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

@@ -29,7 +29,7 @@ header{background:var(--brand);color:#fff;padding:14px 16px 16px}
 .controls{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:10px;margin-top:14px}
 .controls label{display:flex;flex-direction:column;font-size:13px;color:var(--lime);gap:4px}
 .controls input,.controls select{min-height:44px;border-radius:10px;border:0;padding:0 10px;font-size:16px;background:#fff;color:#10201c;width:100%}
-.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,.8fr);gap:10px}
+.row2{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:10px}
 .toggles{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
 .chip{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 12px;border-radius:999px;background:rgba(255,255,255,.12);color:#fff;font-size:14px}
 .chip input{width:18px;height:18px;accent-color:var(--lime)}
@@ -61,7 +61,6 @@ main{padding:14px 16px 40px}
    <div class="row2">
     <label>Date<input type="date" id="date"></label>
     <label>Start<input type="time" id="time" step="300"></label>
-    <label>Flat km/h<input type="number" id="speed" min="10" max="50" step="0.5" inputmode="decimal"></label>
    </div>
   </div>
   <div class="toggles">
@@ -115,13 +114,24 @@ main{padding:14px 16px 40px}
 .stop:last-child{border-bottom:0}
 .sgrid{display:grid;grid-template-columns:28px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr) 44px;gap:8px;align-items:end}
 .sgrid label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:3px}
-.sgrid input[type=date],.sgrid input[type=time]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 8px;font-size:16px;background:var(--bg);width:100%}
+.sgrid input[type=date],.sgrid input[type=time]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 8px;font-size:16px;background:var(--bg);color:var(--ink);width:100%}
 .num{width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;font-weight:700;font-size:13px;display:grid;place-items:center;margin-bottom:9px}
 .x{width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:transparent;font-size:18px;color:var(--mute)}
 .sopt{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;margin:8px 0 0 36px;font-size:13px;color:var(--mute)}
 .sopt label{display:inline-flex;align-items:center;gap:6px;min-height:32px;color:var(--ink)}
 .sopt input{width:18px;height:18px;accent-color:var(--brand)}
 .sinfo b{color:var(--ink)}
+.prange{border-bottom:1px solid var(--line);padding:10px 0}
+.pgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 44px;gap:8px;align-items:end}
+.pgrid label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:3px}
+.pgrid input{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 8px;font-size:16px;background:var(--bg);color:var(--ink);width:100%}
+.pgrid .x:disabled{opacity:.35;cursor:default}
+.pinfo{font-size:13px;color:var(--mute);margin-top:6px}
+.pinfo b{color:var(--ink)}
+.pinfo.bad{color:var(--head);font-weight:600}
+.pnote{font-size:12px;color:var(--mute);margin:10px 0 0}
+#flatEst{font-size:13px;color:var(--mute);font-weight:600}
+#addRange{background:var(--brand);color:#fff}
 .noStops{color:var(--mute);font-size:14px;margin:8px 0 4px}
 #addStop{background:var(--brand);color:#fff}
 .stopPin{width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;border:2.5px solid #fff;font:700 13px/21px system-ui;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.4)}
@@ -133,6 +143,12 @@ tr.beyond td{opacity:.45}
   <section class="card">
    <div class="cardhead"><h2>Stops</h2><button class="btn sm" id="addStop" type="button">+ Add stop</button></div>
    <div class="stops" id="stops"></div>
+  </section>
+
+  <section class="card">
+   <div class="cardhead"><h2>Power</h2><span id="flatEst"></span><button class="btn sm" id="addRange" type="button">+ Add range</button></div>
+   <div class="stops"><div id="power"></div>
+    <p class="pnote">Average watts per part of the route (km as ridden). Climbing watts apply from 2&nbsp;% gradient, blended in from flat. Descents use flat watts, capped at 50&nbsp;km/h.</p></div>
   </section>
 
   <section class="sum" id="sum"></section>
@@ -169,7 +185,7 @@ details.set{background:var(--card);border:1px solid var(--line);border-radius:16
 details.set summary{min-height:48px;display:flex;align-items:center;font-weight:700;cursor:pointer}
 .setgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;padding-bottom:14px}
 .setgrid label{display:flex;flex-direction:column;font-size:13px;color:var(--mute);gap:4px}
-.setgrid input[type=number]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 10px;font-size:16px;background:var(--bg)}
+.setgrid input[type=number]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 10px;font-size:16px;background:var(--bg);color:var(--ink)}
 .models{display:flex;flex-wrap:wrap;gap:8px}
 .models label{flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:14px;min-height:36px;padding:0 10px;border:1px solid var(--line);border-radius:999px}
 .danger{background:transparent;border:1.5px solid var(--head);color:var(--head);border-radius:10px;min-height:44px;padding:0 14px;font-weight:600}
@@ -192,8 +208,6 @@ details.set summary{min-height:48px;display:flex;align-items:center;font-weight:
   <summary>Rider &amp; forecast settings</summary>
   <div class="setgrid">
    <label>Rider + bike weight (kg)<input type="number" id="mass" min="40" max="160" step="1"></label>
-   <label>Climbing effort (% extra power uphill)<input type="number" id="boost" min="0" max="60" step="5"></label>
-   <label>Max descent speed (km/h)<input type="number" id="vmax" min="25" max="90" step="1"></label>
    <div>
     <div style="font-size:13px;color:var(--mute);margin-bottom:6px">Weather models to combine</div>
     <div class="models" id="models"></div>
