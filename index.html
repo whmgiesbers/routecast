@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Routecast</title>
+<meta name="theme-color" content="#00463c">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="lib/leaflet.css">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f8f6,#0d1513);--card:light-dark(#fff,#15211e);--ink:light-dark(#10201c,#e8f0ec);--mute:light-dark(#5b6b66,#93a59f);--line:light-dark(#dfe6e3,#263632);--brand:#00463c;--lime:#e6f5c8;--accent:#ff6f59;--head:#e4572e;--tail:#2a9d5c;--rain:#2f7fd8;--temp:#e8a33d}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;overflow-x:clip}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+
+header{background:var(--brand);color:#fff;padding:14px 16px 16px}
+.wrap{max-width:960px;margin:0 auto}
+.top{display:flex;align-items:center;gap:10px}
+.top h1{margin:0;font-size:22px;letter-spacing:-.01em;flex:1}
+.top h1 span{color:var(--lime);font-weight:500}
+.btn{min-height:44px;padding:0 16px;border-radius:12px;border:0;background:var(--lime);color:var(--brand);font-weight:700;display:inline-flex;align-items:center;gap:8px}
+.btn.ghost{background:transparent;color:#fff;border:1.5px solid rgba(255,255,255,.45);font-weight:600}
+.btn.sm{min-height:36px;padding:0 12px;font-size:14px}
+.controls{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:10px;margin-top:14px}
+.controls label{display:flex;flex-direction:column;font-size:13px;color:var(--lime);gap:4px}
+.controls input,.controls select{min-height:44px;border-radius:10px;border:0;padding:0 10px;font-size:16px;background:#fff;color:#10201c;width:100%}
+.row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,.8fr);gap:10px}
+.toggles{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.chip{display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:0 12px;border-radius:999px;background:rgba(255,255,255,.12);color:#fff;font-size:14px}
+.chip input{width:18px;height:18px;accent-color:var(--lime)}
+.shift{display:inline-flex;gap:4px;margin-left:auto}
+.shift .btn{min-width:44px;justify-content:center;padding:0 10px}
+@media(max-width:620px){.controls{grid-template-columns:1fr}.shift{margin-left:0}}
+main{padding:14px 16px 40px}
+.status{font-size:14px;color:var(--mute);margin:0 0 10px;min-height:20px}
+.status.err{color:var(--head);font-weight:600}
+.empty{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px 20px;text-align:center}
+.empty h2{margin:0 0 6px;font-size:22px}
+.empty p{color:var(--mute);margin:0 0 16px}
+.empty .btn{background:var(--brand);color:#fff}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+ <div class="wrap">
+  <div class="top">
+   <h1>Route<span>cast</span></h1>
+   <button class="btn ghost sm" id="importBtn" type="button">+ GPX</button>
+   <input type="file" id="file" accept=".gpx,application/gpx+xml,application/xml,text/xml" hidden>
+  </div>
+  <div class="controls">
+   <label>Route
+    <select id="route"><option value="">No routes yet</option></select>
+   </label>
+   <div class="row2">
+    <label>Date<input type="date" id="date"></label>
+    <label>Start<input type="time" id="time" step="300"></label>
+    <label>Flat km/h<input type="number" id="speed" min="10" max="50" step="0.5" inputmode="decimal"></label>
+   </div>
+  </div>
+  <div class="toggles">
+   <label class="chip"><input type="checkbox" id="reverse"> Reverse</label>
+   <label class="chip"><input type="checkbox" id="windAdj" checked> Wind affects pace</label>
+   <div class="shift">
+    <button class="btn ghost sm" id="minus" type="button" aria-label="Start one hour earlier">−1h</button>
+    <button class="btn ghost sm" id="plus" type="button" aria-label="Start one hour later">+1h</button>
+    <button class="btn ghost sm" id="refresh" type="button" aria-label="Refresh forecast">↻</button>
+   </div>
+  </div>
+ </div>
+</header>
+
+<style>
+.sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+.kpi b{display:block;font-size:24px;line-height:1.15;letter-spacing:-.01em}
+.kpi small{display:block;color:var(--mute);font-size:13px}
+.kpi .lab{font-size:13px;color:var(--mute);margin-bottom:2px}
+.split{display:flex;height:10px;border-radius:5px;overflow:hidden;margin:8px 0 4px;background:var(--line)}
+.split i{display:block;height:100%}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;margin-bottom:14px}
+.cardhead{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.cardhead h2{margin:0;font-size:16px;flex:1}
+.seg{display:inline-flex;background:var(--bg);border-radius:10px;padding:3px;gap:2px}
+.seg button{border:0;background:transparent;min-height:36px;padding:0 12px;border-radius:8px;font-size:14px;color:var(--mute);font-weight:600}
+.seg button[aria-pressed=true]{background:var(--brand);color:#fff}
+#map{height:min(58vh,460px);background:var(--line)}
+.legend{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;color:var(--mute)}
+.legend .bar{flex:1;height:8px;border-radius:4px}
+.warr{display:flex;flex-direction:column;align-items:center;pointer-events:none}
+.warr svg{width:26px;height:26px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.5))}
+.warr span{font:700 11px/1 system-ui;color:#fff;background:rgba(16,32,28,.8);padding:2px 4px;border-radius:4px;margin-top:-2px}
+</style>
+<main class="wrap">
+ <p class="status" id="status" role="status"></p>
+
+ <section class="empty" id="empty">
+  <h2>Weather along your ride</h2>
+  <p>Import a GPX file from Strava, Komoot, Garmin or any route planner. You'll see wind, rain and temperature for where you'll be, when you'll be there.</p>
+  <button class="btn" id="importBtn2" type="button">Import a GPX route</button>
+ </section>
+
+ <div id="out" hidden>
+  <section class="sum" id="sum"></section>
+
+  <section class="card">
+   <div class="cardhead">
+    <h2>Map</h2>
+    <div class="seg" id="mode" role="group" aria-label="Colour route by">
+     <button type="button" data-m="wind" aria-pressed="true">Wind</button>
+     <button type="button" data-m="rain" aria-pressed="false">Rain</button>
+     <button type="button" data-m="temp" aria-pressed="false">Temp</button>
+    </div>
+   </div>
+   <div id="map"></div>
+   <div class="legend" id="legend"></div>
+  </section>
+
+<style>
+#chartBox{position:relative;padding:4px 0 0;touch-action:pan-y}
+#chart{display:block;width:100%;height:330px}
+#chart text{font:11px system-ui;fill:var(--mute)}
+#chart .ttl{font-weight:700;fill:var(--ink)}
+.readout{padding:10px 12px;border-top:1px solid var(--line);font-size:14px;display:flex;flex-wrap:wrap;gap:4px 14px}
+.readout b{font-size:15px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-size:12px;color:var(--mute);font-weight:600}
+tbody tr{cursor:pointer}
+tbody tr:hover,tbody tr.on{background:light-dark(#eef5f0,#1c2b27)}
+.tag{display:inline-block;font-size:12px;font-weight:700;padding:1px 6px;border-radius:6px;color:#fff}
+.dir{display:inline-block;width:14px;text-align:center}
+.scroll{overflow-x:auto}
+details.set{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:0 14px}
+details.set summary{min-height:48px;display:flex;align-items:center;font-weight:700;cursor:pointer}
+.setgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;padding-bottom:14px}
+.setgrid label{display:flex;flex-direction:column;font-size:13px;color:var(--mute);gap:4px}
+.setgrid input[type=number]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 10px;font-size:16px;background:var(--bg)}
+.models{display:flex;flex-wrap:wrap;gap:8px}
+.models label{flex-direction:row;align-items:center;gap:6px;color:var(--ink);font-size:14px;min-height:36px;padding:0 10px;border:1px solid var(--line);border-radius:999px}
+.danger{background:transparent;border:1.5px solid var(--head);color:var(--head);border-radius:10px;min-height:44px;padding:0 14px;font-weight:600}
+.foot{font-size:12px;color:var(--mute);margin-top:14px}
+.foot a{color:inherit}
+</style>
+  <section class="card">
+   <div class="cardhead"><h2>Along the route</h2><small id="chartHint" style="color:var(--mute);font-size:13px">Drag across the chart</small></div>
+   <div id="chartBox"><svg id="chart" role="img" aria-label="Temperature, rain, wind and elevation along the route"></svg></div>
+   <div class="readout" id="readout"></div>
+  </section>
+
+  <section class="card">
+   <div class="cardhead"><h2>Checkpoints</h2></div>
+   <div class="scroll"><table><thead><tr><th>km</th><th>Time</th><th>Temp</th><th>Rain</th><th>Wind km/h</th></tr></thead><tbody id="rows"></tbody></table></div>
+  </section>
+ </div>
+
+ <details class="set" id="settings">
+  <summary>Rider &amp; forecast settings</summary>
+  <div class="setgrid">
+   <label>Rider + bike weight (kg)<input type="number" id="mass" min="40" max="160" step="1"></label>
+   <label>Climbing effort (% extra power uphill)<input type="number" id="boost" min="0" max="60" step="5"></label>
+   <label>Max descent speed (km/h)<input type="number" id="vmax" min="25" max="90" step="1"></label>
+   <div>
+    <div style="font-size:13px;color:var(--mute);margin-bottom:6px">Weather models to combine</div>
+    <div class="models" id="models"></div>
+   </div>
+  </div>
+  <div style="padding-bottom:14px"><button class="danger" id="del" type="button">Delete this route</button></div>
+ </details>
+ <p class="foot">Weather: <a href="https://open-meteo.com/">Open-Meteo</a> (KNMI, DWD, ECMWF, Météo-France models). Map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>, © <a href="https://carto.com/attributions">CARTO</a>.</p>
+</main>
+
+<script src="lib/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
