@@ -108,14 +108,43 @@ function paceModel() {
     return Math.max(1.5, lo);
   };
 }
-function timeRoute(pts, start, headAt) {
-  const sp = paceModel(), t = [start];
+// stops: [{date:'YYYY-MM-DD', from:'HH:MM', until:'HH:MM', daily:bool}] -> sorted absolute intervals
+const localUnix = (date, hm, addDays = 0) => {
+  const [Y, M, D] = date.split('-').map(Number), [h, m] = hm.split(':').map(Number);
+  return new Date(Y, M - 1, D + addDays, h, m).getTime() / 1000;
+};
+function expandStops(list) {
+  const out = [];
+  list.forEach((st, idx) => {
+    if (!st.date || !st.from || !st.until) return;
+    for (let k = 0; k < (st.daily ? 30 : 1); k++) {
+      const s = localUnix(st.date, st.from, k);
+      let e = localUnix(st.date, st.until, k);
+      if (e <= s) e = localUnix(st.date, st.until, k + 1); // runs past midnight
+      out.push({ s, e, idx });
+    }
+  });
+  out.sort((a, b) => a.s - b.s);
+  const merged = [];
+  for (const x of out) { const l = merged[merged.length - 1]; if (l && x.s <= l.e) l.e = Math.max(l.e, x.e); else merged.push({ ...x }); }
+  return merged;
+}
+// returns arrival time per point, stops actually used, and pure riding time
+function timeRoute(pts, start, headAt, stops) {
+  const sp = paceModel(), t = [], hits = [];
+  let now = start, k = 0, moving = 0;
+  const pause = i => {
+    while (k < stops.length && stops[k].e <= now) k++;
+    if (k < stops.length && stops[k].s <= now && i < pts.length - 1) { hits.push({ i, arr: now, dep: stops[k].e, idx: stops[k].idx }); now = stops[k].e; k++; }
+  };
+  t.push(now); pause(0);
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1], dd = pts[i].d - a.d;
-    const h = headAt ? headAt(i - 1) : 0;
-    t.push(t[i - 1] + dd / sp(a.grade, h));
+    const dt = dd / sp(a.grade, headAt ? headAt(i - 1) : 0);
+    moving += dt; now += dt; t.push(now); pause(i);
   }
-  return t; // unix seconds
+  if (hits.length && hits[0].i === 0) t[0] = hits[0].dep; // start time falls inside a stop: wait, then go
+  return { t, hits, moving };
 }
 
 /* ---------- weather (Open-Meteo) ---------- */
@@ -139,7 +168,8 @@ async function fetchOne(model, locs, d0, d1) {
   return j;
 }
 async function getWeather(locs, t0, t1) {
-  const d0 = ymd(t0 - 3600), d1 = ymd(t1 + 3600);
+  const maxEnd = Math.floor(Date.now() / 1000) + 15 * 86400;
+  const d0 = ymd(t0 - 3600), d1 = ymd(Math.min(t1 + 3600, maxEnd));
   const want = ['best_match', ...cfg.models];
   const res = await Promise.allSettled(want.map(m => fetchOne(m, locs, d0, d1)));
   const ok = res.map((r, i) => r.status === 'fulfilled' ? { m: want[i], d: r.value } : null).filter(Boolean);
@@ -152,14 +182,17 @@ async function getWeather(locs, t0, t1) {
     const H = times.length, L = { T: [], AT: [], P: [], PP: [], WS: [], U: [], V: [], G: [], GX: [], agree: [], n: [], Tlo: [], Thi: [] };
     for (let h = 0; h < H; h++) {
       let T = 0, AT = 0, P = 0, WS = 0, U = 0, V = 0, Gs = 0, GX = 0, ag = 0, n = 0, lo = 99, hi = -99;
-      for (const o of use) {
-        const y = o.d[li] && o.d[li].hourly; if (!y) continue;
+      for (const o of use) acc(o);
+      if (!n && !use.includes(base)) acc(base); // models without data this far ahead: use the default forecast
+      function acc(o) {
+        const y = o.d[li] && o.d[li].hourly; if (!y) return;
         const tt = y.temperature_2m[h], ws = y.wind_speed_10m[h], wd = y.wind_direction_10m[h];
-        if (tt == null || ws == null || wd == null) continue;
+        if (tt == null || ws == null || wd == null) return;
         n++; T += tt; AT += y.apparent_temperature[h] ?? tt; const pr = y.precipitation[h] ?? 0; P += pr; if (pr >= 0.1) ag++;
         WS += ws; U += -ws * Math.sin(wd * RAD); V += -ws * Math.cos(wd * RAD);
         const g = y.wind_gusts_10m[h] ?? ws; Gs += g; GX = Math.max(GX, g); lo = Math.min(lo, tt); hi = Math.max(hi, tt);
       }
+      L.ok = L.ok || []; L.ok.push(n > 0);
       n = n || 1;
       L.T.push(T / n); L.AT.push(AT / n); L.P.push(P / n); L.WS.push(WS / n); L.U.push(U / n); L.V.push(V / n);
       L.G.push(Gs / n); L.GX.push(GX); L.agree.push(ag); L.n.push(n); L.Tlo.push(lo); L.Thi.push(hi);
@@ -168,7 +201,9 @@ async function getWeather(locs, t0, t1) {
     }
     return L;
   });
-  return { times, locs: out, models: use.map(o => o.m), failed: want.filter(m => !ok.find(o => o.m === m)), at: Date.now() };
+  let lastOk = times.length - 1;
+  while (lastOk > 0 && !out.every(L => L.ok[lastOk])) lastOk--;
+  return { times, horizon: times[lastOk] + 3600, locs: out, models: use.map(o => o.m), failed: want.filter(m => !ok.find(o => o.m === m)), at: Date.now() };
 }
 function wxAt(wx, li, t) {
   const L = wx.locs[li], T0 = wx.times[0], n = wx.times.length;
@@ -205,8 +240,8 @@ async function run(force) {
     pts[pts.length - 1].grade = 0;
   }
   const total = pts[pts.length - 1].d;
-  // forecast sample points along the route (~every 2–4 km, max 50)
-  const every = Math.max(2000, total / 49);
+  // forecast sample points along the route (~every 2–8 km, max 70)
+  const every = Math.max(2000, total / 69);
   const samp = []; const keyIdx = new Map(); const locs = [];
   for (let d = 0; ; d += every) {
     const i = Math.min(pts.length - 1, Math.round(Math.min(d, total) / STEP));
@@ -220,31 +255,49 @@ async function run(force) {
     for (const s of samp) { const dd = Math.abs(pts[s.i].d - p.d); if (dd < bd) { bd = dd; best = s; } }
     return best.li;
   });
-  const t1 = timeRoute(pts, start, null);
+  const stops = expandStops(r.stops || []);
+  const p1 = timeRoute(pts, start, null, stops), t1 = p1.t;
   status(`Getting forecast for ${locs.length} points…`);
   let wx;
   try { wx = await getWeather(locs, start, t1[t1.length - 1] + 3 * 3600); }
   catch (e) { if (my === runId) status(navigator.onLine === false ? 'You are offline. Connect to get a forecast.' : 'Forecast failed: ' + e.message, true); return; }
   if (my !== runId) return;
-  let times = t1;
+  let pass = p1;
   if ($('#windAdj').checked) {
     const headAt = i => { const w = wxAt(wx, liOf[i], t1[i]); return 0.7 * w.WS / 3.6 * Math.cos((w.WD - pts[i].brg) * RAD); };
-    times = timeRoute(pts, start, headAt);
+    pass = timeRoute(pts, start, headAt, stops);
   }
+  const times = pass.t;
   const rows = pts.map((p, i) => {
     const w = wxAt(wx, liOf[i], times[i]);
     const rel = (((w.WD - p.brg) % 360) + 540) % 360 - 180; // 0 = straight into your face
-    return { ...p, t: times[i], ...w, rel, head: w.WS * Math.cos(rel * RAD), cross: w.WS * Math.sin(rel * RAD) };
+    return { ...p, t: times[i], ...w, rel, head: w.WS * Math.cos(rel * RAD), cross: w.WS * Math.sin(rel * RAD), beyond: times[i] > wx.horizon };
   });
-  state.result = { rows, samp, wx, start, still: t1[t1.length - 1] - start, total, routeId: r.id, rev: $('#reverse').checked };
+  // weather at each stop while you're there
+  const hits = pass.hits.map(h => {
+    const li = liOf[h.i]; let tmin = 99, amin = 99, mm = 0, gmax = 0, ppmax = 0, wmax = 0, wdir = 0;
+    for (let t = h.arr; t < h.dep; t += 1800) {
+      const w = wxAt(wx, li, t);
+      tmin = Math.min(tmin, w.T); amin = Math.min(amin, w.AT); mm += w.P * Math.min(0.5, (h.dep - t) / 3600);
+      gmax = Math.max(gmax, w.G); ppmax = Math.max(ppmax, w.PP ?? 0); if (w.WS > wmax) { wmax = w.WS; wdir = w.WD; }
+    }
+    return { ...h, d: pts[h.i].d, lat: pts[h.i].lat, lon: pts[h.i].lon, tmin, amin, mm, gmax, ppmax, wmax, wdir, beyond: h.dep > wx.horizon };
+  });
+  hits.forEach(h => { rows[h.i].dep = h.dep; rows[h.i].stop = h; });
+  const end = times[times.length - 1];
+  state.multi = new Date(start * 1000).toDateString() !== new Date(end * 1000).toDateString();
+  state.result = { rows, samp, wx, start, hits, moving: pass.moving, moving0: p1.moving, total, routeId: r.id, rev: $('#reverse').checked };
   state.cursor = Math.min(state.cursor, rows.length - 1);
   const miss = wx.failed.filter(m => m !== 'best_match').map(m => (MODELS.find(x => x[0] === m) || [0, m])[1]);
-  status(`Forecast ${fmtT(wx.at / 1000)} · ${wx.models.length} model${wx.models.length > 1 ? 's' : ''} combined` + (miss.length ? ` · unavailable: ${miss.join(', ')}` : ''));
+  const far = rows.findIndex(x => x.beyond);
+  status(`Forecast ${fmtT(wx.at / 1000)} · ${wx.models.length} model${wx.models.length > 1 ? 's' : ''} combined` + (miss.length ? ` · unavailable: ${miss.join(', ')}` : '') +
+    (far >= 0 ? ` · No forecast yet after km ${Math.round(rows[far].d / 1000)} (${fmtW(rows[far].t)}). Forecasts reach about 16 days ahead.` : ''), far >= 0);
   render.all();
 }
 
 /* ---------- formatting & colour ---------- */
 const fmtT = s => new Date(s * 1000).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+const fmtW = s => (state.multi ? new Date(s * 1000).toLocaleDateString('en-GB', { weekday: 'short' }) + ' ' : '') + fmtT(s); // adds weekday on multi-day rides
 const fmtDur = s => { const m = Math.round(s / 60); return Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0'); };
 const r0 = x => Math.round(x), r1 = x => (Math.round(x * 10) / 10).toFixed(1);
 function ramp(stops, v) {
@@ -275,25 +328,25 @@ function status(msg, err) { const s = $('#status'); s.textContent = msg || ''; s
 /* ---------- rendering ---------- */
 const render = {
   empty(isEmpty) { $('#empty').hidden = !isEmpty; $('#out').hidden = isEmpty; },
-  all() { this.summary(); this.map(); this.chart(); this.table(); this.cursor(); },
+  all() { this.summary(); this.map(); this.chart(); this.table(); this.cursor(); stopInfo(); },
 
   summary() {
-    const { rows, start, still, total } = state.result, end = rows[rows.length - 1].t, dur = end - start;
+    const { rows, start, total, hits, moving, moving0 } = state.result, end = rows[rows.length - 1].t, dur = end - start;
     let climb = 0, rainMm = 0, wetKm = 0, maxPP = 0, maxG = 0, tmin = 99, tmax = -99, amin = 99, hd = 0, cr = 0, tl = 0, calm = 0;
     for (let i = 1; i < rows.length; i++) {
       const a = rows[i - 1], b = rows[i], dd = b.d - a.d;
       if (b.ele > a.ele) climb += b.ele - a.ele;
-      rainMm += a.P * (b.t - a.t) / 3600; if (a.P >= 0.1) wetKm += dd / 1000;
+      rainMm += a.P * (b.t - (a.dep || a.t)) / 3600; if (a.P >= 0.1) wetKm += dd / 1000;
       const [tg] = windTag(a);
       if (tg === 'Calm') calm += dd; else if (tg === 'Headwind' || tg === 'Cross-head' && Math.abs(a.rel) < 70) hd += dd; else if (tg === 'Tailwind' || tg === 'Cross-tail' && Math.abs(a.rel) > 110) tl += dd; else cr += dd;
     }
     for (const r of rows) { maxPP = Math.max(maxPP, r.PP ?? 0); maxG = Math.max(maxG, r.G); tmin = Math.min(tmin, r.T); tmax = Math.max(tmax, r.T); amin = Math.min(amin, r.AT); }
     const tot = hd + cr + tl + calm || 1, pc = x => Math.round(x / tot * 100);
-    const windEff = $('#windAdj').checked ? Math.round((dur - still) / 60) : null;
+    const windEff = $('#windAdj').checked ? Math.round((moving - moving0) / 60) : null;
     const dry = rainMm < 0.2 && maxPP < 30;
     $('#sum').innerHTML = `
-      <div class="kpi"><div class="lab">Ride</div><b>${fmtT(start)} → ${fmtT(end)}</b><small>${r1(total / 1000)} km · ${fmtDur(dur)} · ${r0(climb)} m up</small></div>
-      <div class="kpi"><div class="lab">Temperature</div><b>${r0(tmin)}–${r0(tmax)} °C</b><small>Feels like down to ${r0(amin)} °C</small></div>
+      <div class="kpi"><div class="lab">Ride</div><b>${fmtW(start)} → ${fmtW(end)}</b><small>${r1(total / 1000)} km · ${fmtDur(moving)} riding${hits.length ? ` · ${hits.length} stop${hits.length > 1 ? 's' : ''} · ${fmtDur(dur)} total` : ''} · ${r0(climb)} m up</small></div>
+      <div class="kpi"><div class="lab">Temperature while riding</div><b>${r0(tmin)}–${r0(tmax)} °C</b><small>Feels like down to ${r0(amin)} °C</small></div>
       <div class="kpi"><div class="lab">Rain</div><b>${dry ? 'Dry' : r1(rainMm) + ' mm'}</b><small>${dry ? 'Max chance ' + r0(maxPP) + '%' : r1(wetKm) + ' km in rain · max chance ' + r0(maxPP) + '%'}</small></div>
       <div class="kpi"><div class="lab">Wind for you</div>
         <div class="split" aria-hidden="true"><i style="width:${pc(hd)}%;background:#c9302c"></i><i style="width:${pc(cr)}%;background:#e2b24a"></i><i style="width:${pc(tl)}%;background:#1a8f4e"></i><i style="width:${pc(calm)}%;background:#9fb3ad"></i></div>
@@ -305,27 +358,45 @@ const render = {
     const { rows, samp } = state.result, mode = cfg.mode, sc = SC[mode];
     if (!state.map) {
       state.map = L.map('map', { zoomControl: true, attributionControl: true }).setView([rows[0].lat, rows[0].lon], 11);
-      const dark = matchMedia('(prefers-color-scheme: dark)').matches;
-      L.tileLayer(`https://{s}.basemaps.cartocdn.com/${dark ? 'dark_all' : 'light_all'}/{z}/{x}/{y}{r}.png`, { maxZoom: 19, subdomains: 'abcd', attribution: '© OpenStreetMap, © CARTO' }).addTo(state.map);
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' }).addTo(state.map);
       state.layers = L.layerGroup().addTo(state.map);
       state.marker = L.circleMarker([0, 0], { radius: 8, color: '#fff', weight: 3, fillColor: '#10201c', fillOpacity: 1 }).addTo(state.map);
     }
     const g = state.layers; g.clearLayers();
     // casing then coloured chunks
-    L.polyline(rows.map(r => [r.lat, r.lon]), { color: '#10201c', weight: 9, opacity: .35 }).addTo(g);
+    L.polyline(rows.map(r => [r.lat, r.lon]), { color: '#10201c', weight: 10, opacity: .45 }).addTo(g);
     let chunk = [[rows[0].lat, rows[0].lon]], col = ramp(sc.stops, sc.v(rows[0]));
     for (let i = 1; i < rows.length; i++) {
       chunk.push([rows[i].lat, rows[i].lon]);
       const c = ramp(sc.stops, sc.v(rows[i]));
       if (c !== col || i === rows.length - 1) { L.polyline(chunk, { color: col, weight: 6, opacity: 1, lineCap: 'round' }).addTo(g); chunk = [[rows[i].lat, rows[i].lon]]; col = c; }
     }
-    // wind arrows at forecast points (up to 14)
-    const stepA = Math.max(1, Math.ceil(samp.length / 14));
+    // invisible wide line on top so a tap anywhere on the route shows details
+    const hit = L.polyline(rows.map(r => [r.lat, r.lon]), { color: '#000', weight: 22, opacity: 0 }).addTo(g);
+    hit.on('click', e => {
+      let bi = 0, bd = 1e12;
+      rows.forEach((r, i) => { const d = (r.lat - e.latlng.lat) ** 2 + ((r.lon - e.latlng.lng) * Math.cos(r.lat * RAD)) ** 2; if (d < bd) { bd = d; bi = i; } });
+      state.cursor = bi; render.cursor();
+      const r = rows[bi], [tg] = windTag(r);
+      L.popup({ autoPan: false }).setLatLng([r.lat, r.lon]).setContent(`<b>km ${r1(r.d / 1000)} · ${fmtW(r.t)}</b><br>You ride ${compass(r.brg)}, wind from ${compass(r.WD)} ${r0(r.WS)} km/h<br><b>${tg}</b> · ${r0(r.T)} °C · ${r.P >= 0.05 ? r1(r.P) + ' mm/h' : 'dry'}`).openOn(state.map);
+    });
+    // direction-of-travel chevrons, so you can see which way the route runs
+    const nCh = 16, every = rows.length / nCh;
+    for (let k = 0; k < nCh; k++) {
+      const r = rows[Math.min(rows.length - 1, Math.round((k + 0.5) * every))];
+      L.marker([r.lat, r.lon], { icon: L.divIcon({ html: `<svg viewBox="0 0 16 16" class="chev" style="transform:rotate(${r.brg}deg)"><path d="M3 11l5-5 5 5" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 11l5-5 5 5" fill="none" stroke="#10201c" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`, className: '', iconSize: [20, 20], iconAnchor: [10, 10] }), interactive: false, keyboard: false }).addTo(g);
+    }
+    // wind arrows at forecast points (up to 12), pointing the way the wind blows
+    const stepA = Math.max(1, Math.ceil(samp.length / 12));
     for (let k = 0; k < samp.length; k += stepA) {
       const r = rows[samp[k].i];
-      const html = `<div class="warr"><svg viewBox="0 0 24 24" style="transform:rotate(${r.WD + 180}deg)"><path d="M12 2l7 16-7-4-7 4z" fill="#fff" stroke="#10201c" stroke-width="1.5" stroke-linejoin="round"/></svg><span>${r0(r.WS)}</span></div>`;
-      L.marker([r.lat, r.lon], { icon: L.divIcon({ html, className: '', iconSize: [30, 40], iconAnchor: [15, 20] }), interactive: false, keyboard: false }).addTo(g);
+      const html = `<div class="warr"><svg viewBox="0 0 24 24" style="transform:rotate(${r.WD + 180}deg)"><path d="M12 21V5M6 10.5 12 4l6 6.5" fill="none" stroke="#10201c" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 21V5M6 10.5 12 4l6 6.5" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span>${r0(r.WS)}</span></div>`;
+      L.marker([r.lat, r.lon], { icon: L.divIcon({ html, className: '', iconSize: [30, 44], iconAnchor: [15, 22] }), interactive: false, keyboard: false }).addTo(g);
     }
+    state.result.hits.forEach((h, n) => {
+      L.marker([h.lat, h.lon], { icon: L.divIcon({ html: `<div class="stopPin">${n + 1}</div>`, className: '', iconSize: [26, 26], iconAnchor: [13, 13] }) })
+        .bindPopup(`<b>Stop ${n + 1} · km ${r1(h.d / 1000)}</b><br>${fmtW(h.arr)} → ${fmtW(h.dep)}<br>Low ${r0(h.tmin)} °C (feels ${r0(h.amin)}) · rain ${r1(h.mm)} mm · gusts ${r0(h.gmax)} km/h`).addTo(g);
+    });
     L.circleMarker([rows[0].lat, rows[0].lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#1a8f4e', fillOpacity: 1 }).bindTooltip('Start').addTo(g);
     const z = rows[rows.length - 1];
     L.circleMarker([z.lat, z.lon], { radius: 7, color: '#fff', weight: 2, fillColor: '#c9302c', fillOpacity: 1 }).bindTooltip('Finish').addTo(g);
@@ -333,7 +404,7 @@ const render = {
     if (state.fitFor !== fitKey) { state.map.fitBounds(L.latLngBounds(rows.map(r => [r.lat, r.lon])), { padding: [24, 24] }); state.fitFor = fitKey; }
     setTimeout(() => state.map.invalidateSize(), 50);
     const grad = `linear-gradient(90deg,${sc.stops.map((s, i) => `${s[1]} ${i / (sc.stops.length - 1) * 100}%`).join(',')})`;
-    const unit = mode === 'wind' ? 'Arrows: wind direction, km/h' : mode === 'rain' ? 'mm per hour' : 'Air temperature';
+    const unit = mode === 'wind' ? 'Arrows: where the wind blows to (km/h). Chevrons: your direction. Tap the route for details.' : mode === 'rain' ? 'mm per hour' : 'Air temperature';
     $('#legend').innerHTML = `<span>${sc.lab[0]}</span><span class="bar" style="background:${grad}"></span><span>${sc.lab[2]}</span><span style="margin-left:8px">${unit}</span>`;
   },
 
@@ -344,14 +415,17 @@ const render = {
     let s = '';
     // time ticks on top
     const t0 = rows[0].t, tEnd = rows[rows.length - 1].t;
-    let hr = Math.ceil(t0 / 3600) * 3600;
-    const tickEvery = (tEnd - t0) > 5 * 3600 ? 7200 : 3600;
-    let ri = 0;
+    const mv = state.result.moving, tickEvery = mv > 30 * 3600 ? 6 * 3600 : mv > 12 * 3600 ? 3 * 3600 : mv > 5 * 3600 ? 7200 : 3600;
+    let hr = Math.ceil(t0 / tickEvery) * tickEvery, ri = 0, lastX = -99, lastDay = '';
     for (; hr <= tEnd; hr += tickEvery) {
       while (ri < rows.length - 1 && rows[ri].t < hr) ri++;
-      const x = X(rows[ri].d);
-      s += `<line x1="${x}" x2="${x}" y1="14" y2="322" stroke="var(--line)"/><text x="${x}" y="11" text-anchor="middle">${fmtT(hr)}</text>`;
+      if (rows[ri].t - hr > tickEvery) continue; // you're stopped at this hour
+      const x = X(rows[ri].d); if (x - lastX < 44) continue; lastX = x;
+      const day = new Date(hr * 1000).toLocaleDateString('en-GB', { weekday: 'short' });
+      const lab = state.multi && day !== lastDay ? day + ' ' + fmtT(hr) : fmtT(hr); lastDay = day;
+      s += `<line x1="${x}" x2="${x}" y1="14" y2="322" stroke="var(--line)"/><text x="${x}" y="11" text-anchor="middle">${lab}</text>`;
     }
+    state.result.hits.forEach((h, n) => { const x = X(h.d); s += `<line x1="${x}" x2="${x}" y1="16" y2="322" stroke="var(--accent)" stroke-width="2" stroke-dasharray="5 3"/><circle cx="${x}" cy="22" r="8" fill="var(--accent)"/><text x="${x}" y="25.5" text-anchor="middle" style="fill:#fff;font-weight:700">${n + 1}</text>`; });
     for (const [name, y] of bands) s += `<text class="ttl" x="${L0 + 4}" y="${y - 5}">${name}</text>`;
     // temp
     const [, ty, th] = bands[0];
@@ -381,7 +455,7 @@ const render = {
     s += `<path d="${path(r => EY(r.ele))}L${X(total)} ${ey + eh}L${L0} ${ey + eh}Z" fill="var(--mute)" opacity=".3"/>`;
     s += `<text x="${L0 - 4}" y="${ey + 8}" text-anchor="end">${r0(emax)}</text><text x="${L0 - 4}" y="${ey + eh}" text-anchor="end">${r0(emin)}</text>`;
     // km axis
-    const kmStep = total > 120e3 ? 20 : total > 50e3 ? 10 : 5;
+    const kmStep = [5, 10, 20, 25, 50, 100, 200].find(k => total / 1000 / k <= (W - L0) / 42) || 500;
     for (let k = kmStep; k * 1000 < total; k += kmStep) s += `<text x="${X(k * 1000)}" y="${ey + eh + 12}" text-anchor="middle">${k}</text>`;
     s += `<text x="${L0}" y="${ey + eh + 12}">km</text>`;
     s += `<line id="cur" x1="0" x2="0" y1="14" y2="322" stroke="var(--ink)" stroke-width="1.5"/>`;
@@ -393,18 +467,25 @@ const render = {
 
   table() {
     const { rows, total } = state.result;
-    const stepKm = total > 150e3 ? 10 : 5, out = [];
+    const stepKm = total > 400e3 ? 25 : total > 150e3 ? 10 : 5, out = [];
     for (let k = 0; ; k += stepKm) {
       const i = Math.min(rows.length - 1, Math.round(Math.min(k * 1000, total) / STEP));
       out.push(i);
       if (k * 1000 >= total) break;
     }
+    state.result.hits.forEach(h => { if (!out.includes(h.i)) out.push(h.i); });
+    out.sort((a, b) => a - b);
     $('#rows').innerHTML = out.map(i => {
+      const st = rows[i].stop, n = st ? state.result.hits.indexOf(st) + 1 : 0;
+      const stopRow = st ? `<tr class="stoprow" data-i="${i}"><td colspan="5"><b>Stop ${n}</b> · ${fmtW(st.arr)} → ${fmtW(st.dep)} · low ${r0(st.tmin)}° (feels ${r0(st.amin)}°) · ${st.mm >= 0.1 ? r1(st.mm) + ' mm rain' : 'dry'} · wind ${compass(st.wdir)} up to ${r0(st.wmax)}, gusts ${r0(st.gmax)}${st.beyond ? ' · beyond forecast' : ''}</td></tr>` : '';
+      return rowHtml(i) + stopRow;
+    }).join('');
+    function rowHtml(i) {
       const r = rows[i], [tg, tc] = windTag(r);
       const rain = r.P >= 0.1 ? `${r1(r.P)} mm` : 'dry';
-      const pp = r.PP != null ? ` <small style="color:var(--mute)">${r0(r.PP)}%</small>` : '';
-      return `<tr data-i="${i}"><td>${r1(r.d / 1000)}</td><td>${fmtT(r.t)}</td><td>${r0(r.T)}° <small style="color:var(--mute)">${r0(r.AT)}°</small></td><td>${rain}${pp}</td><td><span class="dir" style="transform:rotate(${r.WD + 180}deg)">↑</span> ${compass(r.WD)} ${r0(r.WS)} <span class="tag" style="background:${tc}">${tg.replace('wind', '').replace('Cross-h', 'X-h').replace('Cross-t', 'X-t')}</span></td></tr>`;
-    }).join('');
+      const pp = r.PP != null && (r.P >= 0.1 || r.PP >= 10) ? ` <small style="color:var(--mute)">${r0(r.PP)}%</small>` : '';
+      return `<tr data-i="${i}"${r.beyond ? ' class="beyond"' : ''}><td>${r1(r.d / 1000)}</td><td>${fmtW(r.t)}</td><td>${r0(r.T)}° <small style="color:var(--mute)">${r0(r.AT)}°</small></td><td>${rain}${pp}</td><td><span class="dir" style="transform:rotate(${r.WD + 180}deg)">↑</span> ${compass(r.WD)} ${r0(r.WS)} <span class="tag" style="background:${tc}">${tg.replace('wind', '').replace('Cross-h', 'X-h').replace('Cross-t', 'X-t')}</span></td></tr>`;
+    }
   },
 
   cursor() {
@@ -414,13 +495,65 @@ const render = {
     if (state.marker) state.marker.setLatLng([r.lat, r.lon]);
     const [tg, tc] = windTag(r);
     const agree = r.n > 1 ? ` · ${r.agree}/${r.n} models wet` : '';
-    $('#readout').innerHTML = `<span><b>km ${r1(r.d / 1000)}</b> at <b>${fmtT(r.t)}</b></span>
+    $('#readout').innerHTML = `<span><b>km ${r1(r.d / 1000)}</b> at <b>${fmtW(r.t)}</b>${r.stop ? ` · <b>stop until ${fmtW(r.dep)}</b>` : ''}${r.beyond ? ' · <b>beyond forecast</b>' : ''}</span>
       <span><b>${r1(r.T)} °C</b> feels ${r0(r.AT)} °C${r.n > 1 ? ` <small style="color:var(--mute)">(models ${r0(r.Tlo)}–${r0(r.Thi)})</small>` : ''}</span>
       <span>Rain <b>${r.P >= 0.05 ? r1(r.P) + ' mm/h' : 'none'}</b>${r.PP != null ? ' · ' + r0(r.PP) + '% chance' : ''}${agree}</span>
-      <span>Wind <b>${compass(r.WD)} ${r0(r.WS)} km/h</b>, gusts ${r0(r.G)} · <span class="tag" style="background:${tc}">${tg}</span> ${r.WS >= 6 ? (r.head >= 0 ? r0(r.head) + ' km/h against you' : r0(-r.head) + ' km/h behind you') : ''}</span>`;
+      <span>You ride <b>${compass(r.brg)}</b> · wind from <b>${compass(r.WD)} ${r0(r.WS)} km/h</b>, gusts ${r0(r.G)} · <span class="tag" style="background:${tc}">${tg}</span> ${r.WS >= 6 ? (r.head >= 0 ? r0(r.head) + ' km/h against you' : r0(-r.head) + ' km/h behind you') : ''}</span>`;
     document.querySelectorAll('#rows tr').forEach(tr => tr.classList.toggle('on', +tr.dataset.i === state.cursor));
   },
 };
+
+/* ---------- stops editor (saved with each route) ---------- */
+function renderStops() {
+  const r = activeRoute(), box = $('#stops');
+  if (!r) { box.innerHTML = ''; return; }
+  const list = r.stops || [];
+  box.innerHTML = list.length ? list.map((st, k) => `
+    <div class="stop" data-k="${k}">
+      <div class="sgrid">
+        <div class="num">${k + 1}</div>
+        <label class="sd">${st.daily ? 'From date' : 'Date'}<input type="date" data-f="date" value="${esc(st.date)}"></label>
+        <label class="sf">Stop at<input type="time" data-f="from" step="300" value="${esc(st.from)}"></label>
+        <label class="su">Ride on at<input type="time" data-f="until" step="300" value="${esc(st.until)}"></label>
+        <button class="x" type="button" data-del="${k}" aria-label="Remove stop ${k + 1}">✕</button>
+      </div>
+      <div class="sopt"><label><input type="checkbox" data-f="daily" ${st.daily ? 'checked' : ''}> Repeat every day</label><span class="sinfo" id="si${k}"></span></div>
+    </div>`).join('') : '<p class="noStops">No stops. Add one to pause the ride, for example overnight from 21:00 to 05:00. Stops run past midnight on their own.</p>';
+  stopInfo();
+}
+function stopInfo() {
+  const r = activeRoute(); if (!r || !state.result || state.result.routeId !== r.id) return;
+  (r.stops || []).forEach((st, k) => {
+    const el = $('#si' + k); if (!el) return;
+    const hs = state.result.hits.filter(h => h.idx === k);
+    el.innerHTML = hs.length ? hs.map(h => `<b>km ${Math.round(h.d / 1000)}</b> · ${fmtW(h.arr)} → ${fmtW(h.dep)}`).join(' · ') : 'Not reached on this ride';
+  });
+}
+function saveStops() { store.set('routes', routes); }
+function bindStops() {
+  $('#addStop').addEventListener('click', () => {
+    const r = activeRoute(); if (!r) return;
+    r.stops = r.stops || [];
+    const prev = r.stops[r.stops.length - 1];
+    let date = $('#date').value;
+    if (prev) { const [Y, M, D] = prev.date.split('-').map(Number), d = new Date(Y, M - 1, D + 1); date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+    r.stops.push({ date, from: prev ? prev.from : '21:00', until: prev ? prev.until : '05:00', daily: false });
+    saveStops(); renderStops(); run();
+  });
+  $('#stops').addEventListener('change', e => {
+    const f = e.target.dataset.f, row = e.target.closest('.stop'), r = activeRoute();
+    if (!f || !row || !r) return;
+    const st = r.stops[+row.dataset.k];
+    st[f] = f === 'daily' ? e.target.checked : e.target.value;
+    saveStops();
+    if (f === 'daily') { const lab = row.querySelector('.sd'); lab.firstChild.textContent = st.daily ? 'From date' : 'Date'; }
+    soon();
+  });
+  $('#stops').addEventListener('click', e => {
+    const b = e.target.closest('[data-del]'), r = activeRoute(); if (!b || !r) return;
+    r.stops.splice(+b.dataset.del, 1); saveStops(); renderStops(); run();
+  });
+}
 
 /* ---------- route list & inputs ---------- */
 function fillRoutes() {
@@ -431,6 +564,7 @@ function fillRoutes() {
   }).join('') : '<option value="">No routes yet</option>';
   if (!routes.find(r => r.id === state.routeId)) state.routeId = routes[0] ? routes[0].id : '';
   sel.value = state.routeId;
+  renderStops();
   $('#del').disabled = !routes.length;
 }
 async function importFile(file) {
@@ -464,7 +598,7 @@ function bind() {
   $('#importBtn').addEventListener('click', pick);
   $('#importBtn2').addEventListener('click', pick);
   $('#file').addEventListener('change', e => { const f = e.target.files[0]; if (f) importFile(f); e.target.value = ''; });
-  $('#route').addEventListener('change', e => { state.routeId = e.target.value; store.set('last', state.routeId); state.cursor = 0; run(); });
+  $('#route').addEventListener('change', e => { state.routeId = e.target.value; store.set('last', state.routeId); state.cursor = 0; renderStops(); run(); });
   $('#date').addEventListener('change', soon);
   $('#time').addEventListener('change', e => { cfg.timeOfDay = e.target.value; saveCfg(); soon(); });
   $('#speed').addEventListener('input', e => { const v = +e.target.value; if (v >= 10 && v <= 50) { cfg.speed = v; saveCfg(); soon(); } });
@@ -520,6 +654,6 @@ async function takeShared() {
 }
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
-initInputs(); bind(); fillRoutes();
+initInputs(); bind(); bindStops(); fillRoutes();
 takeShared().then(done => { if (!done) run(); });
 }

@@ -91,10 +91,13 @@ main{padding:14px 16px 40px}
 .seg button{border:0;background:transparent;min-height:36px;padding:0 12px;border-radius:8px;font-size:14px;color:var(--mute);font-weight:600}
 .seg button[aria-pressed=true]{background:var(--brand);color:#fff}
 #map{height:min(58vh,460px);background:var(--line)}
-.legend{display:flex;align-items:center;gap:8px;padding:8px 12px;font-size:12px;color:var(--mute)}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:8px 12px;font-size:12px;color:var(--mute)}
 .legend .bar{flex:1;height:8px;border-radius:4px}
 .warr{display:flex;flex-direction:column;align-items:center;pointer-events:none}
-.warr svg{width:26px;height:26px;filter:drop-shadow(0 1px 1px rgba(0,0,0,.5))}
+.warr svg{width:28px;height:28px}
+.chev{width:20px;height:20px;display:block}
+.leaflet-tile-pane{filter:grayscale(.75) contrast(.9)}
+@media(prefers-color-scheme:dark){.leaflet-tile-pane{filter:grayscale(.8) invert(1) hue-rotate(180deg) brightness(.85) contrast(.85)}}
 .warr span{font:700 11px/1 system-ui;color:#fff;background:rgba(16,32,28,.8);padding:2px 4px;border-radius:4px;margin-top:-2px}
 </style>
 <main class="wrap">
@@ -106,7 +109,32 @@ main{padding:14px 16px 40px}
   <button class="btn" id="importBtn2" type="button">Import a GPX route</button>
  </section>
 
+<style>
+.stops{padding:4px 12px 12px}
+.stop{border-bottom:1px solid var(--line);padding:10px 0}
+.stop:last-child{border-bottom:0}
+.sgrid{display:grid;grid-template-columns:28px minmax(0,1.3fr) minmax(0,1fr) minmax(0,1fr) 44px;gap:8px;align-items:end}
+.sgrid label{display:flex;flex-direction:column;font-size:12px;color:var(--mute);gap:3px}
+.sgrid input[type=date],.sgrid input[type=time]{min-height:44px;border-radius:10px;border:1px solid var(--line);padding:0 8px;font-size:16px;background:var(--bg);width:100%}
+.num{width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;font-weight:700;font-size:13px;display:grid;place-items:center;margin-bottom:9px}
+.x{width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:transparent;font-size:18px;color:var(--mute)}
+.sopt{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;margin:8px 0 0 36px;font-size:13px;color:var(--mute)}
+.sopt label{display:inline-flex;align-items:center;gap:6px;min-height:32px;color:var(--ink)}
+.sopt input{width:18px;height:18px;accent-color:var(--brand)}
+.sinfo b{color:var(--ink)}
+.noStops{color:var(--mute);font-size:14px;margin:8px 0 4px}
+#addStop{background:var(--brand);color:#fff}
+.stopPin{width:26px;height:26px;border-radius:50%;background:var(--accent);color:#fff;border:2.5px solid #fff;font:700 13px/21px system-ui;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+tr.stoprow td{white-space:normal;background:light-dark(#fff1ee,#2a1d1a);font-size:13px;border-left:4px solid var(--accent)}
+tr.beyond td{opacity:.45}
+@media(max-width:420px){.sgrid{grid-template-columns:26px minmax(0,1fr) minmax(0,1fr) 44px}.sgrid .sd{grid-column:2/4}.sgrid .x{grid-row:1;grid-column:4}.sgrid .num{grid-row:1;grid-column:1}.sgrid .sf{grid-row:2;grid-column:2}.sgrid .su{grid-row:2;grid-column:3}}
+</style>
  <div id="out" hidden>
+  <section class="card">
+   <div class="cardhead"><h2>Stops</h2><button class="btn sm" id="addStop" type="button">+ Add stop</button></div>
+   <div class="stops" id="stops"></div>
+  </section>
+
   <section class="sum" id="sum"></section>
 
   <section class="card">
@@ -173,7 +201,7 @@ details.set summary{min-height:48px;display:flex;align-items:center;font-weight:
   </div>
   <div style="padding-bottom:14px"><button class="danger" id="del" type="button">Delete this route</button></div>
  </details>
- <p class="foot">Weather: <a href="https://open-meteo.com/">Open-Meteo</a> (KNMI, DWD, ECMWF, Météo-France models). Map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>, © <a href="https://carto.com/attributions">CARTO</a>.</p>
+ <p class="foot">Weather: <a href="https://open-meteo.com/">Open-Meteo</a> (KNMI, DWD, ECMWF, Météo-France models). Map © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>.</p>
 </main>
 
 <script src="lib/leaflet.js"></script>
